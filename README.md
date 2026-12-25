@@ -1,52 +1,144 @@
-# voice-passability-model
+# Фальцетная модель пасса
 
-A fixed training pipeline for a model that scores how a voice is heard on a feminine–masculine scale (0–100),
-used by the Qt_voice Telegram bot. Data keeps growing; the pipeline stays the same, and every backbone goes
-through the same stages and the same scorecard.
+*[English summary below](#english-summary).*
 
-No audio, ratings or speaker identities are in this repository. Paths point to a data directory (`VPM_DATA`).
+Модель слушает 5 секунд речи и ставит оценку от 0 до 100: насколько женственно звучит голос. 0 — голос
+воспринимается как цис-мужской, около 50 — как неестественный или андрогинный, 100 — как цис-женский. Она работает
+в Telegram-боте [@QtVoice_bot](https://t.me/QtVoice_bot) и его миниаппе с 23 декабря 2026 года.
 
-## Stages
+Здесь лежат код обучения, результаты и ссылка на веса. Звука, оценок и данных людей в репозитории нет.
 
-| Stage | Module | Output in `work/` |
+## Как попробовать
+
+Веса — в [релизе falsetto-20261223](https://github.com/liya243/voice-passability-model/releases/tag/falsetto-20261223).
+
+```
+pip install -r falsetto/requirements.txt
+python falsetto/score.py falsetto-20261223_fp32.onnx voice.wav
+```
+
+| Файл | Размер | Где используется |
 |---|---|---|
-| Snapshot of all recordings and rating tables | `vpm.snapshot` | `snapshot/recordings.csv`, `snapshot/ratings/` |
-| Voice check per 0.5 s (silero VAD) | `vpm.voicecheck` | `voicecheck/<source>.npz` |
-| Cis labels from two gender classifiers, validated first | `vpm.cislabel` | `cislabel/labels.csv` |
-| Target: expert-anchored consensus, per-rater monotone scales, pair votes | `vpm.target` | `target/items.csv`, `raters.csv`, `pairs.csv` |
-| Split by voice (gold voices always test) | `vpm.split` | — |
-| Scorecard windows (fixed per snapshot) | `vpm.scorecard build` | `scorecard/windows.csv` |
-| Frozen-feature probe of a backbone | `vpm.probe <backbone>` | `preds/probe_<backbone>.csv` |
-| Fine-tuning | `vpm.train` | `runs/<name>/`, `preds/<name>.csv` |
-| Any model on the scorecard windows | `vpm.predict` | `preds/<name>.csv` |
-| Report | `vpm.scorecard report preds/*.csv` | `scorecard/<name>.json` + table |
+| `falsetto-20261223_fp32.onnx` | 468 МБ | команда `/pass` в боте |
+| `falsetto-20261223_uint8.onnx` | 145 МБ | оценка в реальном времени в миниаппе |
+| `falsetto-20261223_net.pt`, `_detector.npz` | 380 и 3 МБ | сеть и детектор отдельно, для дообучения |
+
+## В чём была проблема
+
+Предыдущие версии (на Whisper и mHuBERT) имели хорошую среднюю ошибку, но раздражали людей. Мы сравнили их с
+оценками экспертки, преподавательницы вокала, и нашли две грубые ошибки, которые среднее скрывает.
+
+1. **Сжатый верх шкалы.** Голосам, которым экспертка ставила 85 и выше, модели давали около 80. Причина — в цели
+   обучения: оценки экспертки смешивались с оценками обычных слушателей, а те ставят хорошим голосам заметно меньше
+   (92 у экспертки против 77 у слушателей на одних и тех же 14 отрезках).
+2. **Фальцет.** Речь фальцетом получала 66–84 балла. Экспертка ставит ей не больше 50: высота женская, а звучание
+   неестественное. Одной высоты тона мало, нужно различать, как голос звучит.
+
+Поэтому теперь мы смотрим не только на среднюю ошибку (MAE), но и на долю грубых промахов в обе стороны и на то,
+сохраняется ли порядок голосов.
+
+## Как устроена тренировка
 
 ```
-export VPM_DATA=~/data
-python -m vpm.snapshot
-python -m vpm.voicecheck
-python -m vpm.target
-python -m vpm.scorecard build
-python -m vpm.predict --model legacy:model_archive_20261121/runs/ft3/best.pt --calib sys_new/pass_onnx/ft3_calibration_half_v1.json --name ft3_bot
-python -m vpm.probe mhubert147
-python -m vpm.scorecard report work/preds/*.csv
+окна по 5 с ──> mHuBERT-147, верхние 6 слоёв из 12 дообучаются
+                 1) 2 эпохи на оценках слушателей
+                 2) 8 эпох только на оценках экспертки ──────────> балл сети ─┐
+                                                                               ├─> итог 0–100
+окна по 5 с ──> исходный mHuBERT-147 ──> детектор фальцета ──> уверенность ───┘
 ```
 
-## Scorecard
+1. **Данные.** Русская речь, окна по 5 секунд: 5240 окон с оценками слушателей и 1095 с оценками экспертки. Голоса из
+   эталона в обучение не попадают.
+2. **Сеть** ([`falsetto/train.py`](falsetto/train.py)). Основа —
+   [mHuBERT-147](https://huggingface.co/utter-project/mHuBERT-147), многоязычный HuBERT. Сначала она учится на
+   слушателях, которых больше, затем только на экспертке. Так слушатели дают объём, а шкалу задаёт экспертка.
+   - Выход линейный: сигмоида сжимала бы края шкалы.
+   - Потери: отклонение от оценки и порядок пар с разницей от 10 баллов. Редкие участки шкалы весят больше.
+3. **Детектор фальцета** ([`falsetto/detector.py`](falsetto/detector.py)). Логистическая регрессия на признаках слоёв
+   3, 5, 7 и 9 исходного mHuBERT. Примеры — обычная речь и речь фальцетом 100 дикторов корпуса
+   [JVS](https://sites.google.com/site/shinnosuketakamichi/research-topics/jvs_corpus), а также 143 наших окна с
+   высоким тоном, которым экспертка поставила 30–55.
+4. **Итоговое правило** ([`falsetto/model.py`](falsetto/model.py)). Чем увереннее детектор, тем ближе балл
+   подтягивается к 45. Баллы ниже 45 не меняются.
+5. **Экспорт.** Сеть, детектор и правило собираются в один файл ONNX. Первые 6 слоёв у них общие, поэтому детектор
+   добавляет только 3 слоя.
 
-- **gold**: MAE to the consensus on the 500 gold segments, overall, in 40–90 and per 10-point band (the worst band is reported, so one part of the range cannot quietly fail); Spearman; order accuracy on pairs ≥ 10 points apart.
-- **heldout**: the same on listened items of test voices outside gold.
-- **consistency**: spread of one recording's voiced windows (people: about 4.7 points).
-- **language**: TidyVoice speakers recorded in several languages — how far the language moves a speaker's mean, next to the same-language noise floor.
-- **cis**: median score of cis women and cis men; share of cis women below 80.
+Новых оценок для этой модели не собирали: хватило по-другому использовать те, что были.
 
-## Loss
+### Что дал порядок обучения
 
-Scale (Huber to the consensus) + order (RankNet on consensus pairs and miniapp pair votes) + same voice within a recording (hinge at 5 points) + same speaker across languages (hinge, optional adversarial language head) + cis floors/ceilings.
+Проверка по 5 частям на 1095 окнах экспертки, голоса не пересекаются. Один запуск на вариант, без детектора.
 
-## Data sources
+| Чему учили | MAE | Хорошие голоса занижены на 15+ | Порядок пар |
+|---|---|---|---|
+| смесь слушателей и экспертки | 11,8 | 25 % | 90,1 % |
+| только экспертка | 11,9 | 13 % | 90,1 % |
+| **слушатели, затем экспертка** | **11,0** | **10 %** | **90,6 %** |
 
-- Own recordings and ratings (private).
-- [TidyVoice](https://datacollective.mozillafoundation.org/) (TidyVoiceX_ASV, derived from Common Voice, CC0): one speaker, several languages.
-- Cis voices: own Telegram voice messages, labelled by the classifiers, plus official corpora with gender metadata (`cis/<corpus>/speakers.csv`).
-- Classifiers: [JaesungHuh/voice-gender-classifier](https://huggingface.co/JaesungHuh/voice-gender-classifier) (MIT), [audeering/wav2vec2-large-robust-24-ft-age-gender](https://huggingface.co/audeering/wav2vec2-large-robust-24-ft-age-gender) (CC-BY-NC-SA 4.0).
+## Результаты
+
+Рецепт был зафиксирован до проверки. Эталон — 449 отрезков с оценкой экспертки, голоса из него в обучении не
+участвовали.
+
+| | Первая (HuBERT) | Whisper | mHuBERT | **Фальцетная** |
+|---|---|---|---|---|
+| Средняя ошибка (MAE) | 20,7 | 14,8 | 13,4 | **10,7** |
+| Хорошие голоса (от 85) занижены на 15+ | 12 % | 36 % | 23 % | **14 %** |
+| Голоса 30–55 завышены на 20+ | 50 % | 12 % | 14 % | **11 %** |
+| Порядок пар с разницей от 10 баллов | 83,0 % | 90,2 % | 91,4 % | **93,1 %** |
+
+- **Надёжно лучше прежней mHuBERT** по MAE: −2,7, 95 % интервал [−3,5; −1,9], и по порядку: +1,6 пункта [0,2; 2,9].
+- **Не доказано:** выигрыш по занижениям на грани (−8,7 пункта [−18,8; 0,0]), а разница по завышениям может быть
+  случайной (−3,4 [−9,2; +2,4]).
+- **Для сравнения:** при повторной оценке тех же записей сама экспертка сохраняет порядок в 94 % пар.
+- **Сжатая версия** (uint8) на эталоне не хуже: MAE 10,6, порядок 93,3 %. Отдельные баллы отличаются от полной в
+  среднем на 2.
+
+## Ограничения
+
+- **Фальцет решён не до конца.** На пяти записях речи фальцетом среднее стало 66 вместо 70, а обычный голос того же
+  человека получает 93 вместо 80. Разрыв вырос, но порог 50 ещё не достигнут, и одну запись детектор пропускает.
+  По этим записям мы сверялись во время разработки, это не слепой тест.
+- **Это шкала одной экспертки.** До средней оценки обычных слушателей новая модель дальше, чем прежняя: MAE 13,0
+  против 7,8.
+- **Близкие голоса модель почти не различает:** при разнице меньше 10 баллов порядок верен примерно в 60 % пар.
+  Сравнивать 86 и 91 не стоит.
+- **Обучение — на русской речи.** На других языках модель почти не проверена.
+- **Финальная сеть обучена с одним seed**, независимого повтора не было.
+- **Оценка описывает звук записи, а не человека.** Она зависит от микрофона, шума и дня. Не используйте её, чтобы
+  определять пол или гендер людей и судить о них.
+
+## Что в репозитории
+
+| Папка | Что внутри |
+|---|---|
+| [`falsetto/`](falsetto) | текущая модель: обучение, детектор, экспорт, запуск на своём файле |
+| [`vpm/`](vpm) | прежний общий пайплайн: снимок данных, окна, разбиение по голосам, карточка проверки |
+
+Повторить обучение целиком без наших данных нельзя, но код подойдёт для своих: формат описан в начале
+`falsetto/train.py` и `falsetto/detector.py`.
+
+## Лицензия весов
+
+Веса распространяются по [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/): это условие
+mHuBERT-147, на котором они построены. Пользоваться, делиться и дорабатывать можно, указав авторство и сохранив ту же
+лицензию. **Коммерческое использование запрещено.** Детектор обучен на корпусе JVS, его звук тоже разрешён только
+для некоммерческих целей.
+
+- mHuBERT-147: Boito et al., 2024, [arXiv:2406.06371](https://arxiv.org/abs/2406.06371).
+- JVS: S. Takamichi et al., University of Tokyo.
+
+## English summary
+
+A model that scores how feminine a voice sounds in 5 s of speech (0–100), used in the @QtVoice_bot Telegram bot.
+Earlier versions had a good mean error but compressed the top of the scale and over-scored falsetto speech.
+
+- **Training:** mHuBERT-147 is fine-tuned first on ordinary listeners, then only on one expert (a voice teacher).
+- **Falsetto:** a detector trained on JVS and on our own windows pulls confident falsetto towards 45.
+- **Held-out reference (449 segments, expert's scale):** MAE 10.7 (previous model 13.4), pair order 93.1 % (91.4 %).
+- **Limits:** falsetto is only partly solved (66 on average for five demo recordings; the expert gives at most 50),
+  the scale is one expert's, and the training speech is Russian.
+
+The score describes a recording, not a person; do not use it to infer anyone's sex or gender.
+Weights are in the [release](https://github.com/liya243/voice-passability-model/releases/tag/falsetto-20261223) under
+CC BY-NC-SA 4.0, non-commercial only. No audio, ratings or personal data are published.
