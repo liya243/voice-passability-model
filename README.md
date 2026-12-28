@@ -94,6 +94,12 @@ python falsetto/score.py falsetto-20261223_fp32.onnx voice.wav
 - **Сжатая версия** (uint8) на эталоне не хуже: MAE 10,6, порядок 93,3 %. Отдельные баллы отличаются от полной в
   среднем на 2.
 
+## Насколько точнее можно сделать
+
+Предел средней ошибки — около 5 баллов: сама экспертка, переслушивая запись, ставит немного другой балл. Сейчас ошибка
+10,7. Вдвое больше оценок снизили бы её примерно до 10, поэтому выгоднее разбирать грубые промахи, чем наращивать
+разметку. Расчёт и кривая обучения — в [`docs/accuracy_limit.md`](docs/accuracy_limit.md).
+
 ## Ограничения
 
 - **Фальцет решён не до конца.** На пяти записях речи фальцетом среднее стало 66 вместо 70, а обычный голос того же
@@ -136,6 +142,8 @@ Earlier versions had a good mean error but compressed the top of the scale and o
 - **Training:** mHuBERT-147 is fine-tuned first on ordinary listeners, then only on one expert (a voice teacher).
 - **Falsetto:** a detector trained on JVS and on our own windows pulls confident falsetto towards 45.
 - **Held-out reference (449 segments, expert's scale):** MAE 10.7 (previous model 13.4), pair order 93.1 % (91.4 %).
+- **Accuracy limit:** about 5 points of MAE, set by how consistently the expert repeats a score
+  ([details](docs/accuracy_limit.md), in Russian). Doubling the expert ratings would cut the error by roughly 9 %.
 - **Limits:** falsetto is only partly solved (66 on average for five demo recordings; the expert gives at most 50),
   the scale is one expert's, and the training speech is Russian.
 
